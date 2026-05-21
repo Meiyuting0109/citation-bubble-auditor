@@ -1,0 +1,4 @@
+interface:
+  display_name: "Citation Bubble Auditor"
+  short_description: "Audit bibliography thought bubbles"
+  default_prompt: "Analyze my bibliography, Zotero export, or citation list and tell me whether I am trapped in a citation bubble."
