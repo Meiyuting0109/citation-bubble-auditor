@@ -425,11 +425,29 @@ def extract_year(data: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def extract_venue(data: Dict[str, Any], source_kind: str) -> Optional[str]:
+    """Extract journal/venue name from a record regardless of source format."""
+    # CSL-JSON and Zotero API
+    for key in ("container-title", "journalAbbreviation", "publisher", "collection-title"):
+        val = data.get(key)
+        if val and isinstance(val, str):
+            return normalize_space(val)
+    # Zotero data wrapper
+    inner = data.get("data", {})
+    if inner:
+        for key in ("publicationTitle", "publisher", "bookTitle", "encyclopediaTitle"):
+            val = inner.get(key)
+            if val and isinstance(val, str):
+                return normalize_space(val)
+    return None
+
+
 def analyze_records(records: Sequence[Dict[str, Any]], source_kind: str) -> Dict[str, Any]:
     author_counts: collections.Counter[str] = collections.Counter()
     author_display: Dict[str, str] = {}
     type_counts: collections.Counter[str] = collections.Counter()
     year_counts: collections.Counter[int] = collections.Counter()
+    venue_counts: collections.Counter[str] = collections.Counter()
     item_count = 0
     authored_item_count = 0
 
@@ -449,6 +467,9 @@ def analyze_records(records: Sequence[Dict[str, Any]], source_kind: str) -> Dict
         year = extract_year(data)
         if year:
             year_counts[year] += 1
+        venue = extract_venue(data, source_kind)
+        if venue:
+            venue_counts[venue] += 1
         if authors:
             authored_item_count += 1
         for author in authors:
@@ -468,6 +489,13 @@ def analyze_records(records: Sequence[Dict[str, Any]], source_kind: str) -> Dict
     ]
     hhi = sum((count / total_author_mentions) ** 2 for count in author_counts.values()) if total_author_mentions else 0.0
 
+    total_venue_mentions = sum(venue_counts.values())
+    top_venues = [
+        {"venue": v, "count": c, "share": c / total_venue_mentions if total_venue_mentions else 0.0}
+        for v, c in venue_counts.most_common(10)
+    ]
+    venue_hhi = sum((c / total_venue_mentions) ** 2 for c in venue_counts.values()) if total_venue_mentions else 0.0
+
     return {
         "item_count": item_count,
         "authored_item_count": authored_item_count,
@@ -480,7 +508,63 @@ def analyze_records(records: Sequence[Dict[str, Any]], source_kind: str) -> Dict
         "hhi": hhi,
         "type_counts": type_counts,
         "year_counts": year_counts,
+        "venue_counts": venue_counts,
+        "top_venues": top_venues,
+        "venue_hhi": venue_hhi,
+        "unique_venues": len(venue_counts),
     }
+
+
+def topic_essential_authors(top_authors: Sequence[Dict[str, Any]], topic: Optional[str], thesis: Optional[str]) -> set:
+    """Return name keys of authors whose names appear in topic or thesis text.
+
+    Conservative: last-name substring match only. Treat as 'plausibly topic-essential'.
+    """
+    if not topic and not thesis:
+        return set()
+    combined = " ".join(filter(None, [topic, thesis])).lower()
+    essential = set()
+    for row in top_authors:
+        parts = row["name"].lower().split()
+        if any(part in combined for part in parts if len(part) > 2):
+            essential.add(row["key"])
+    return essential
+
+
+def year_bias_analysis(year_counts: "collections.Counter[int]") -> Dict[str, Any]:
+    """Analyse temporal distribution and return flags and a brief note."""
+    if not year_counts:
+        return {"flags": [], "median_year": None, "recent_3_share": 0.0, "note": ""}
+    current_year = dt.datetime.now().year
+    total = sum(year_counts.values())
+    recent_3 = sum(c for y, c in year_counts.items() if y >= current_year - 3)
+    years_present = sorted(year_counts.keys())
+    median_year = years_present[len(years_present) // 2]
+    flags: List[str] = []
+    notes: List[str] = []
+    if total > 0:
+        recent_ratio = recent_3 / total
+        old_ratio = sum(c for y, c in year_counts.items() if y <= current_year - 10) / total
+        if recent_ratio > 0.60:
+            flags.append("very_recent_heavy")
+            notes.append(f"{recent_ratio:.0%} of refs from the last 3 years — foundational works may be missing.")
+        if years_present and (current_year - years_present[-1]) > 5:
+            flags.append("no_recent_refs")
+            notes.append(f"No refs newer than {years_present[-1]} — recent literature may be absent.")
+        if old_ratio < 0.10 and total >= 10:
+            flags.append("shallow_historical_depth")
+            notes.append("Fewer than 10% of refs are 10+ years old — historical depth may be thin.")
+    return {"flags": flags, "median_year": median_year, "recent_3_share": recent_3 / total if total else 0.0, "note": " ".join(notes)}
+
+
+def venue_risk_level(venue_hhi: float, unique_venues: int, item_count: int) -> str:
+    if unique_venues == 0 or item_count < 5:
+        return "n/a"
+    if venue_hhi >= 0.15 or (unique_venues <= 3 and item_count >= 10):
+        return "high"
+    if venue_hhi >= 0.07:
+        return "medium"
+    return "low"
 
 
 def search_wikidata(name: str) -> Optional[Dict[str, Any]]:
@@ -790,10 +874,22 @@ def build_summary(
     thesis: Optional[str],
 ) -> Dict[str, Any]:
     level, notes = risk_level(analysis["top5_share"], analysis["hhi"], analysis["unique_authors"])
+    v_risk = venue_risk_level(analysis["venue_hhi"], analysis["unique_venues"], analysis["item_count"])
+    year_bias = year_bias_analysis(analysis["year_counts"])
+    essential_keys = topic_essential_authors(analysis["top_authors"], topic, thesis)
+
+    top_authors_annotated = []
+    for row in analysis["top_authors"][:10]:
+        entry = {"name": row["name"], "count": row["count"], "share": row["share"]}
+        if row["key"] in essential_keys:
+            entry["topic_essential"] = True
+        top_authors_annotated.append(entry)
+
     summary = {
         "source": source_label,
         "topic": topic,
         "thesis": thesis,
+        # author concentration
         "risk": level,
         "notes": notes,
         "items": analysis["item_count"],
@@ -803,11 +899,16 @@ def build_summary(
         "top5_share": analysis["top5_share"],
         "top10_share": analysis["top10_share"],
         "hhi": analysis["hhi"],
-        "top_authors": [
-            {"name": row["name"], "count": row["count"], "share": row["share"]}
-            for row in analysis["top_authors"][:10]
-        ],
+        "top_authors": top_authors_annotated,
+        # venue concentration
+        "venue_risk": v_risk,
+        "venue_hhi": analysis["venue_hhi"],
+        "unique_venues": analysis["unique_venues"],
+        "top_venues": analysis.get("top_venues", []),
+        # temporal
         "years": dict(sorted(analysis["year_counts"].items())),
+        "year_bias": year_bias,
+        # types
         "item_types": dict(analysis["type_counts"].most_common()),
         "missing_counter_positions": list(missing),
     }
@@ -871,6 +972,9 @@ def render_counter_table(items: Dict[Any, int], key_header: str, count_header: s
 def render_markdown_report(summary: Dict[str, Any], wikidata: Optional[Dict[str, Any]] = None) -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
     top = summary["top_authors"][0] if summary["top_authors"] else {"name": "none", "count": 0, "share": 0.0}
+    risk_emoji = {"low": "🟢", "medium": "🟡", "high": "🔴"}.get(summary["risk"], "⚪")
+    venue_emoji = {"low": "🟢", "medium": "🟡", "high": "🔴", "n/a": "⚪"}.get(summary.get("venue_risk", "n/a"), "⚪")
+
     lines = [
         "---",
         "type: citation-bubble-audit",
@@ -898,43 +1002,125 @@ def render_markdown_report(summary: Dict[str, Any], wikidata: Optional[Dict[str,
         lines.append(f"- Topic：{summary['topic']}")
     if summary.get("thesis"):
         lines.append(f"- Thesis/lens：{summary['thesis']}")
-    if summary["quality_flags"]:
+    if summary.get("quality_flags"):
         lines.append(f"- Quality flags：`{'; '.join(summary['quality_flags'])}`")
 
-    lines.extend(["", "## 如何解讀", "", interpret_summary(summary), "", "## 高頻作者", "", "| Rank | Author | Count | Share |", "|---:|---|---:|---:|"])
-    for idx, row in enumerate(summary["top_authors"], 1):
-        lines.append(f"| {idx} | {row['name']} | {row['count']} | {pct(row['share'])} |")
+    # ── Multi-dimension risk matrix ──────────────────────────────────────────
+    lines.extend([
+        "",
+        "## 多維風險矩陣",
+        "",
+        "| 維度 | 指標 | 風險 |",
+        "|---|---|:---:|",
+        f"| 作者集中度 | HHI {summary['hhi']:.4f}，top-5 share {pct(summary['top5_share'])} | {risk_emoji} {risk_label(summary['risk'])} |",
+    ])
 
-    lines.extend(["", "## 年份分佈", ""])
+    v_risk = summary.get("venue_risk", "n/a")
+    v_hhi = summary.get("venue_hhi", 0.0)
+    uv = summary.get("unique_venues", 0)
+    v_label = risk_label(v_risk) if v_risk in ("low", "medium", "high") else "N/A（資料不足）"
+    lines.append(f"| 期刊/出版來源集中度 | HHI {v_hhi:.4f}，{uv} 個不同來源 | {venue_emoji} {v_label} |")
+
+    year_bias = summary.get("year_bias", {})
+    yflags = year_bias.get("flags", [])
+    if yflags:
+        y_risk_str = "🟡 MEDIUM / 中"
+        y_detail = f"{pct(year_bias.get('recent_3_share', 0))} 來自近3年" if "very_recent_heavy" in yflags else "年份分佈可能偏窄"
+    else:
+        y_risk_str = "🟢 LOW / 低"
+        my = year_bias.get("median_year")
+        y_detail = f"中位年份 {my}" if my else "分佈正常"
+    lines.append(f"| 年份分佈 | {y_detail} | {y_risk_str} |")
+
+    n_types = len(summary.get("item_types", {}))
+    type_detail = f"{n_types} 種文獻類型"
+    type_risk = "🟡 MEDIUM / 中" if n_types == 1 else "🟢 LOW / 低"
+    lines.append(f"| 文獻類型多元性 | {type_detail} | {type_risk} |")
+
+    lines.append("")
+
+    # ── Interpretation ───────────────────────────────────────────────────────
+    lines.extend(["## 如何解讀", "", interpret_summary(summary), ""])
+
+    # ── Top authors with topic-essential annotation ───────────────────────────
+    lines.extend(["## 高頻作者", ""])
+    has_thesis = bool(summary.get("topic") or summary.get("thesis"))
+    if has_thesis:
+        lines.extend(["| Rank | Author | Count | Share | 標注 |", "|---:|---|---:|---:|---|"])
+        for idx, row in enumerate(summary["top_authors"], 1):
+            tag = "✅ topic-essential" if row.get("topic_essential") else ""
+            lines.append(f"| {idx} | {row['name']} | {row['count']} | {pct(row['share'])} | {tag} |")
+        lines.extend([
+            "",
+            "> ✅ topic-essential：作者姓名出現於 topic/thesis 文字中，集中度偏高屬合理範圍；其餘高頻作者仍應確認是否為必要核心。",
+        ])
+    else:
+        lines.extend(["| Rank | Author | Count | Share |", "|---:|---|---:|---:|"])
+        for idx, row in enumerate(summary["top_authors"], 1):
+            lines.append(f"| {idx} | {row['name']} | {row['count']} | {pct(row['share'])} |")
+        lines.extend([
+            "",
+            "> 提示：傳入 `topic` 或 `thesis` 參數可啟用 topic-essential 標注，幫助區分必要引用與習慣性引用。",
+        ])
+
+    # ── Venue concentration ──────────────────────────────────────────────────
+    top_venues = summary.get("top_venues", [])
+    if top_venues:
+        lines.extend(["", "## 期刊／出版來源集中度", ""])
+        lines.extend(["| Rank | Venue | Count | Share |", "|---:|---|---:|---:|"])
+        for idx, v in enumerate(top_venues[:8], 1):
+            lines.append(f"| {idx} | {v['venue']} | {v['count']} | {pct(v['share'])} |")
+        lines.append("")
+
+    # ── Year distribution ────────────────────────────────────────────────────
+    lines.extend(["## 年份分佈", ""])
     lines.extend(render_counter_table(summary["years"], "Year", "Refs"))
+    if year_bias.get("note"):
+        lines.extend(["", f"> ⚠️ {year_bias['note']}"])
+    lines.append("")
 
-    lines.extend(["", "## 類型分佈", ""])
+    # ── Item types ───────────────────────────────────────────────────────────
+    lines.extend(["## 類型分佈", ""])
     lines.extend(render_counter_table(summary["item_types"], "Type", "Count"))
+    lines.append("")
 
-    if summary["missing_counter_positions"]:
-        lines.extend(["", "## 缺席的反方/補充文獻", ""])
+    # ── Missing counter-positions ────────────────────────────────────────────
+    if summary.get("missing_counter_positions"):
+        lines.extend(["## 缺席的反方/補充文獻", ""])
         for row in summary["missing_counter_positions"]:
             reason = row.get("position") or row.get("reason") or "counter-position candidate"
             lines.append(f"- **{row.get('name')}**：{reason}")
+        lines.append("")
 
+    # ── Wikidata ─────────────────────────────────────────────────────────────
     if wikidata:
         rels = wikidata.get("relationships", [])
-        lines.extend(["", "## Wikidata 線索", ""])
+        lines.extend(["## Wikidata 線索", ""])
         if rels:
             lines.extend(f"- {rel}" for rel in rels)
         else:
             lines.append("- 未發現明顯共享機構、師承或 movement 線索。")
+        lines.append("")
+    else:
+        lines.extend([
+            "## Wikidata 線索",
+            "",
+            "> 未執行（預設關閉，約增加 15–30 秒）。加上 `wikidata=true` 可查核：",
+            "> - 高頻作者是否同屬一個機構或實驗室",
+            "> - 是否存在師承關係（doctoral advisor / student）",
+            "> - 是否屬於同一 intellectual movement",
+            "> - 是否有撤稿或身分爭議紀錄（Wikidata 有時會收錄）",
+            "",
+        ])
 
-    lines.extend(
-        [
-            "",
-            "## 下一步",
-            "",
-            "- 若這是單篇論文，先判斷高頻作者是否屬於題目必需的核心文獻。",
-            "- 若要寫文獻綜述，補查與主題相反的方法、材料或學科立場。",
-            "- 若來自 PDF 快速抽取，遇到 quality flags 時應檢查 references 抽取是否混入頁眉、註腳或平台文字。",
-        ]
-    )
+    # ── Next steps ───────────────────────────────────────────────────────────
+    lines.extend([
+        "## 下一步",
+        "",
+        "- 若這是單篇論文，先判斷高頻作者是否屬於題目必需的核心文獻。",
+        "- 若要寫文獻綜述，補查與主題相反的方法、材料或學科立場。",
+        "- 若來自 PDF 快速抽取，遇到 quality flags 時應檢查 references 抽取是否混入頁眉、註腳或平台文字。",
+    ])
     return "\n".join(lines) + "\n"
 
 
